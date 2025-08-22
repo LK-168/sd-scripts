@@ -605,6 +605,33 @@ def generate_dataset_group_by_blueprint(dataset_group_blueprint: DatasetGroupBlu
 
 
 def generate_dreambooth_subsets_config_by_subdirs(train_data_dir: Optional[str] = None, reg_data_dir: Optional[str] = None):
+    # Special case: if train_data_dir (or reg_data_dir) points directly to a tar archive (or tar:internal_dir),
+    # return a single subset using that path so downstream DreamBoothDataset can invoke tar streaming logic.
+    subsets_config = []
+    def is_tar_spec(path: Optional[str]) -> bool:
+        if not path:
+            return False
+        return path.endswith('.tar') or '.tar:' in path
+
+    if is_tar_spec(train_data_dir):
+        # repeat count fallback: 1 (GUI/other layers can still control repeats by duplicating subset if desired)
+        logger.info(f"Detected tar archive train_data_dir: {train_data_dir} -> creating single DreamBooth subset")
+        subsets_config.append({
+            "image_dir": train_data_dir,
+            "num_repeats": 1,
+            "is_reg": False,
+            # class_tokens left None so normal caption / class token fallback semantics apply later
+        })
+    if is_tar_spec(reg_data_dir):
+        logger.info(f"Detected tar archive reg_data_dir: {reg_data_dir} -> creating single Regularization subset")
+        subsets_config.append({
+            "image_dir": reg_data_dir,
+            "num_repeats": 1,
+            "is_reg": True,
+        })
+    # If any tar subset created, we skip directory enumeration (mixing modes would be confusing)
+    if subsets_config:
+        return subsets_config
     def extract_dreambooth_params(name: str) -> Tuple[int, str]:
         tokens = name.split("_")
         try:
@@ -637,11 +664,10 @@ def generate_dreambooth_subsets_config_by_subdirs(train_data_dir: Optional[str] 
 
         return subsets_config
 
-    subsets_config = []
-    subsets_config += generate(train_data_dir, False)
-    subsets_config += generate(reg_data_dir, True)
-
-    return subsets_config
+    subsets_config_dir = []
+    subsets_config_dir += generate(train_data_dir, False)
+    subsets_config_dir += generate(reg_data_dir, True)
+    return subsets_config_dir
 
 
 def generate_controlnet_subsets_config_by_subdirs(

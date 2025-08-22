@@ -27,6 +27,38 @@ import toml
 # from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from tqdm import tqdm
+
+# Tar dataset support
+TAR_SUPPORT_AVAILABLE = False
+try:
+    from library.tar_dataset_util import TarImageReader
+    TAR_SUPPORT_AVAILABLE = True
+except ImportError:
+    try:
+        from .tar_dataset_util import TarImageReader
+        TAR_SUPPORT_AVAILABLE = True
+    except ImportError:
+        try:
+            from tar_dataset_util import TarImageReader
+            TAR_SUPPORT_AVAILABLE = True
+        except ImportError:
+            print("Warning: Tar dataset support not available. tar_dataset_util.py not found.")
+            
+# Simple cache to avoid rebuilding tar index multiple times per training run (no threading as requested)
+if TAR_SUPPORT_AVAILABLE:
+    _tar_reader_cache: dict[str, "TarImageReader"] = {}
+
+    def get_tar_reader(tar_path: str):  # type: ignore[name-defined]
+        """Return a cached TarImageReader instance for tar_path.
+
+        Avoids repeated index building ("Building index for tar file").
+        Single-threaded assumption: simple dict without locks.
+        """
+        reader = _tar_reader_cache.get(tar_path)
+        if reader is None:
+            reader = TarImageReader(tar_path)
+            _tar_reader_cache[tar_path] = reader
+        return reader
 from packaging.version import Version
 
 import torch
@@ -110,6 +142,22 @@ try:
 except:
     pass
 
+# Tar archive support
+try:
+    from library.tar_dataset_util import TarImageReader
+    TAR_SUPPORT_AVAILABLE = True
+except ImportError:
+    try:
+        from .tar_dataset_util import TarImageReader
+        TAR_SUPPORT_AVAILABLE = True
+    except ImportError:
+        try:
+            from tar_dataset_util import TarImageReader
+            TAR_SUPPORT_AVAILABLE = True
+        except ImportError:
+            TAR_SUPPORT_AVAILABLE = False
+            logger.warning("Tar dataset support not available. Please ensure tar_dataset_util.py is present.")
+
 # JPEG-XL on Linux
 try:
     from jxlpy import JXLImagePlugin
@@ -185,6 +233,10 @@ class ImageInfo:
         self.caption: str = caption
         self.is_reg: bool = is_reg
         self.absolute_path: str = absolute_path
+        
+        # 检测是否为 tar 路径并标记
+        self.is_tar_path: bool = ':' in absolute_path and absolute_path.split(':')[0].endswith('.tar')
+        
         self.image_size: Tuple[int, int] = None
         self.resized_size: Tuple[int, int] = None
         self.bucket_reso: Tuple[int, int] = None
@@ -1468,6 +1520,15 @@ class BaseDataset(torch.utils.data.Dataset):
                 )
 
     def get_image_size(self, image_path):
+        if ':' in image_path and image_path.split(':')[0].endswith('.tar'):
+            tar_path, internal_path = image_path.split(':', 1)
+            if TAR_SUPPORT_AVAILABLE:
+                tar_reader = get_tar_reader(tar_path)
+                return tar_reader.get_image_size(internal_path)
+            else:
+                logger.warning(f"tar support not available when trying to get size for {image_path}")
+                return (512, 512)
+        
         if image_path.endswith(".jxl") or image_path.endswith(".JXL"):
             return get_jxl_size(image_path)
         # return imagesize.get(image_path)
@@ -1479,7 +1540,7 @@ class BaseDataset(torch.utils.data.Dataset):
                     image_size = img.size
             except Exception as e:
                 logger.warning(f"failed to get image size: {image_path}, error: {e}")
-                image_size = (0, 0)
+                image_size = (512, 512)
         return image_size
 
     def load_image_with_face_info(self, subset: BaseSubset, image_path: str, alpha_mask=False):
@@ -1930,34 +1991,155 @@ class DreamBoothDataset(BaseDataset):
             return caption
 
         def load_dreambooth_dir(subset: DreamBoothSubset):
-            if not os.path.isdir(subset.image_dir):
-                logger.warning(f"not directory: {subset.image_dir}")
-                return [], [], []
+            print(f"[LOAD DEBUG] Called load_dreambooth_dir with subset.image_dir: {subset.image_dir}")
+            
+            # 检查是否为 tar 路径格式（支持两种：1) archive.tar  2) archive.tar:internal_dir）
+            is_tar_spec = False
+            tar_path = None
+            internal_dir = ""
+            if ':' in subset.image_dir and subset.image_dir.split(':')[0].endswith('.tar'):
+                tar_path, internal_dir = subset.image_dir.split(':', 1)
+                is_tar_spec = True
+            elif subset.image_dir.endswith('.tar'):
+                tar_path = subset.image_dir
+                internal_dir = ""  # 根目录
+                is_tar_spec = True
 
-            info_cache_file = os.path.join(subset.image_dir, self.IMAGE_INFO_CACHE_FILE)
-            use_cached_info_for_subset = subset.cache_info
-            if use_cached_info_for_subset:
-                logger.info(
-                    f"using cached image info for this subset / このサブセットで、キャッシュされた画像情報を使います: {info_cache_file}"
-                )
-                if not os.path.isfile(info_cache_file):
+            if is_tar_spec:
+                print(f"[TAR DEBUG] Detected tar format path")
+                # tar 路径格式: tar_path[:internal_dir]
+                
+                print(f"[TAR DEBUG] Processing tar path: {tar_path}")
+                print(f"[TAR DEBUG] Looking for internal dir: '{internal_dir}'")
+                print(f"[TAR DEBUG] TAR_SUPPORT_AVAILABLE: {TAR_SUPPORT_AVAILABLE}")
+                
+                if not TAR_SUPPORT_AVAILABLE:
+                    logger.error(f"Tar support not available but tar path provided: {subset.image_dir}")
+                    return [], [], []
+                
+                if not os.path.isfile(tar_path):
+                    logger.warning(f"tar file not found: {tar_path}")
+                    return [], [], []
+                
+                # 使用 tar 读取器获取图像路径
+                tar_reader = get_tar_reader(tar_path) if TAR_SUPPORT_AVAILABLE else TarImageReader(tar_path)
+                img_paths = []
+                internal_image_paths = []  # 仅内部相对路径列表，用于尺寸和caption读取
+                
+                # 获取 tar 内所有图像路径
+                all_image_paths = tar_reader.get_image_paths()
+                print(f"[TAR DEBUG] Total images in tar: {len(all_image_paths)}")
+                print(f"[TAR DEBUG] First 5 image paths: {all_image_paths[:5]}")
+                
+                for tar_internal_path in all_image_paths:
+                    # 如果指定了内部目录，只包含该目录下的图像
+                    should_include = internal_dir == "" or tar_internal_path.startswith(internal_dir)
+                    
+                    # 也尝试匹配带斜杠的路径
+                    if not should_include and internal_dir != "":
+                        should_include = tar_internal_path.startswith(f"{internal_dir}/")
+                    
+                    if should_include:
+                        # 构建完整的 tar 路径格式
+                        full_tar_path = f"{tar_path}:{tar_internal_path}"
+                        img_paths.append(full_tar_path)
+                        internal_image_paths.append(tar_internal_path)
+                
+                if len(img_paths) == 0:
+                    logger.warning(f"no images found in tar subset path {subset.image_dir}")
+                    return [], [], []
+                
+                try:
+                    sizes_list = tar_reader.get_images_sizes_batch(internal_image_paths, show_progress=False)
+                except Exception as e:
+                    logger.warning(f"failed to batch read image sizes from tar, will defer to later: {e}")
+                    sizes_list = [None] * len(img_paths)
+                sizes: List[Optional[Tuple[int, int]]] = list(sizes_list)
+            
+                captions = []
+                missing_captions_internal = []
+                caption_ext_list = []
+                if getattr(subset, 'caption_extension', None):
+                    # subset.caption_extension 形如 '.txt'
+                    caption_ext_list.append(subset.caption_extension)
+                for ext in ['.txt', '.caption']:
+                    if ext not in caption_ext_list:
+                        caption_ext_list.append(ext)
+                
+                for internal_image_path in internal_image_paths:
+                    cap = None
+                    try:
+                        cap = tar_reader.read_caption(internal_image_path, caption_extensions=caption_ext_list)
+                    except Exception as e:
+                        logger.debug(f"error reading caption for {internal_image_path} in {tar_path}: {e}")
+                        cap = None
+                    if cap is None and subset.class_tokens is None:
+                        captions.append("")
+                        missing_captions_internal.append(internal_image_path)
+                    else:
+                        if cap is None:
+                            captions.append(subset.class_tokens)
+                            missing_captions_internal.append(internal_image_path)
+                        else:
+                            if subset.enable_wildcard:
+                                lines = [line.strip() for line in cap.splitlines() if line.strip() != ""]
+                                cap = "\n".join(lines)
+                            else:
+                                first_line = cap.splitlines()[0].strip()
+                                cap = first_line
+                            captions.append(cap)
+                
+                if missing_captions_internal:
+                    number_of_missing_captions = len(missing_captions_internal)
+                    number_of_missing_captions_to_show = 5
+                    remaining_missing_captions = number_of_missing_captions - number_of_missing_captions_to_show
                     logger.warning(
-                        f"image info file not found. You can ignore this warning if this is the first time to use this subset"
-                        + " / キャッシュファイルが見つかりませんでした。初回実行時はこの警告を無視してください: {metadata_file}"
+                        f"No caption file found for {number_of_missing_captions} images in tar. Training will continue without captions for these images. If class token exists, it will be used. / {number_of_missing_captions}枚の画像にキャプションファイル( tar )が見つかりませんでした"
                     )
-                    use_cached_info_for_subset = False
-
-            if use_cached_info_for_subset:
-                # json: {`img_path`:{"caption": "caption...", "resolution": [width, height]}, ...}
-                with open(info_cache_file, "r", encoding="utf-8") as f:
-                    metas = json.load(f)
-                img_paths = list(metas.keys())
-                sizes: List[Optional[Tuple[int, int]]] = [meta["resolution"] for meta in metas.values()]
-
-                # we may need to check image size and existence of image files, but it takes time, so user should check it before training
+                    for i, missing_caption in enumerate(missing_captions_internal):
+                        if i >= number_of_missing_captions_to_show:
+                            logger.warning(missing_caption + f"... and {remaining_missing_captions} more")
+                            break
+                        logger.warning(missing_caption)
+                
+                try:
+                    self.set_tag_frequency(os.path.basename(subset.image_dir), captions)
+                except Exception as e:
+                    logger.debug(f"failed to set tag frequency for tar subset {subset.image_dir}: {e}")
+                
+                print(f"[TAR DEBUG] Final image count: {len(img_paths)}")
+                logger.info(f"found tar archive {subset.image_dir} contains {len(img_paths)} image files")
+                return img_paths, captions, sizes
             else:
-                img_paths = glob_images(subset.image_dir, "*")
-                sizes: List[Optional[Tuple[int, int]]] = [None] * len(img_paths)
+                print(f"[LOAD DEBUG] Not a tar path, processing as regular directory")
+                if not os.path.isdir(subset.image_dir):
+                    logger.warning(f"not directory: {subset.image_dir}")
+                    return [], [], []
+
+                info_cache_file = os.path.join(subset.image_dir, self.IMAGE_INFO_CACHE_FILE)
+                use_cached_info_for_subset = subset.cache_info
+                if use_cached_info_for_subset:
+                    logger.info(
+                        f"using cached image info for this subset / このサブセットで、キャッシュされた画像情報を使います: {info_cache_file}"
+                    )
+                    if not os.path.isfile(info_cache_file):
+                        logger.warning(
+                            f"image info file not found. You can ignore this warning if this is the first time to use this subset"
+                            + " / キャッシュファイルが見つかりませんでした。初回実行時はこの警告を無視してください: {metadata_file}"
+                        )
+                        use_cached_info_for_subset = False
+
+                if use_cached_info_for_subset:
+                    # json: {`img_path`:{"caption": "caption...", "resolution": [width, height]}, ...}
+                    with open(info_cache_file, "r", encoding="utf-8") as f:
+                        metas = json.load(f)
+                    img_paths = list(metas.keys())
+                    sizes: List[Optional[Tuple[int, int]]] = [meta["resolution"] for meta in metas.values()]
+
+                    # we may need to check image size and existence of image files, but it takes time, so user should check it before training
+                else:
+                    img_paths = glob_images(subset.image_dir, "*")
+                    sizes: List[Optional[Tuple[int, int]]] = [None] * len(img_paths)
 
                 # new caching: get image size from cache files
                 strategy = LatentsCachingStrategy.get_strategy()
@@ -2088,6 +2270,23 @@ class DreamBoothDataset(BaseDataset):
                 continue
 
             img_paths, captions, sizes = load_dreambooth_dir(subset)
+        for subset in subsets:
+            num_repeats = subset.num_repeats if self.is_training_dataset else 1
+            if num_repeats < 1:
+                logger.warning(
+                    f"ignore subset with image_dir='{subset.image_dir}': num_repeats is less than 1 / num_repeatsが1を下回っているためサブセットを無視します: {num_repeats}"
+                )
+                continue
+
+            if subset in self.subsets:
+                logger.warning(
+                    f"ignore duplicated subset with image_dir='{subset.image_dir}': use the first one / 既にサブセットが登録されているため、重複した後発のサブセットを無視します"
+                )
+                continue
+
+            # 统一使用透明的 load_dreambooth_dir 函数
+            img_paths, captions, sizes = load_dreambooth_dir(subset)
+                
             if len(img_paths) < 1:
                 logger.warning(
                     f"ignore subset with image_dir='{subset.image_dir}': no images found / 画像が見つからないためサブセットを無視します"
@@ -2100,7 +2299,10 @@ class DreamBoothDataset(BaseDataset):
                 num_train_images += num_repeats * len(img_paths)
 
             for img_path, caption, size in zip(img_paths, captions, sizes):
-                info = ImageInfo(img_path, num_repeats, caption, subset.is_reg, img_path)
+                # 对于透明的tar路径，absolute_path就是原始路径
+                absolute_path = img_path
+                
+                info = ImageInfo(img_path, num_repeats, caption, subset.is_reg, absolute_path)
                 info.resize_interpolation = subset.resize_interpolation if subset.resize_interpolation is not None else self.resize_interpolation
                 if size is not None:
                     info.image_size = size
@@ -2111,6 +2313,15 @@ class DreamBoothDataset(BaseDataset):
 
             subset.img_count = len(img_paths)
             self.subsets.append(subset)
+
+        # 调试输出已注册的图像总数
+        try:
+            debug_registered = len(self.image_data)
+            print(f"[TAR DEBUG] Registered images total: {debug_registered}")
+            if debug_registered == 0:
+                print(f"[TAR DEBUG] image_data keys: {list(self.image_data.keys())}")
+        except Exception as e:
+            print(f"[TAR DEBUG] Failed to print registered images: {e}")
 
         images_split_name = "train" if self.is_training_dataset else "validation"
         logger.info(f"{num_train_images} {images_split_name} images with repeats.")
@@ -2933,15 +3144,22 @@ def load_arbitrary_dataset(args, tokenizer=None) -> MinimalDataset:
 
 def load_image(image_path, alpha=False):
     try:
+        if '.tar:' in image_path and TAR_SUPPORT_AVAILABLE:
+            parts = image_path.split('.tar:', 1)
+            if len(parts) == 2:
+                tar_path = parts[0] + '.tar'
+                internal_path = parts[1]
+                tar_reader = get_tar_reader(tar_path)
+                return tar_reader.read_image(internal_path, alpha)
+
         with Image.open(image_path) as image:
             if alpha:
-                if not image.mode == "RGBA":
+                if image.mode != "RGBA":
                     image = image.convert("RGBA")
             else:
-                if not image.mode == "RGB":
+                if image.mode != "RGB":
                     image = image.convert("RGB")
-            img = np.array(image, np.uint8)
-            return img
+            return np.array(image, np.uint8)
     except (IOError, OSError) as e:
         logger.error(f"Error loading file: {image_path}")
         raise e
@@ -2967,7 +3185,7 @@ def trim_and_resize_if_required(
     if image_height > reso[1]:
         trim_size = image_height - reso[1]
         p = trim_size // 2 if not random_crop else random.randint(0, trim_size)
-        # logger.info(f"h {trim_size} {p})
+        # logger.info(f"h {trim_size} {p}")
         image = image[p : p + reso[1]]
 
     # random cropの場合のcropされた値をどうcrop left/topに反映するべきか全くアイデアがない
